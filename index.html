@@ -1958,12 +1958,66 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
  /** Durable, owner-scoped metadata. Game bytes are written only by the separately
   * guarded GamePort while withGameLock retains the native exclusive lock.
   * A fence is local exclusion authority, never a cloud publication capability. */
- const DB='shuffle-sync-repository-v1',DB_VERSION=2,VERSION=1;
+ const DB='shuffle-sync-repository-v1',DB_VERSION=3,VERSION=1;
  const STORES=['ownerStates','journals','operations','bases','recovery','leases'];
  const ALL_STORES=[...STORES,'localRemovals'];
+ // Physical layout v3 (Claude, 7 Dec 2026): long strings and large nested values are stored once
+ // in 'blobs' under a random, never-reused id and referenced from the owner's rows. A save then
+ // writes only new content, and content already read is served from memory (ids are immutable).
+ // Logical rows are unchanged; a row without references (written by v2) is read as it is.
+ const BLOBS='blobs',REF='\u0000ref',STRING_MIN=4096,OBJECT_MIN=32768,blobCaches=new WeakMap();
+ function blobId(){const api=root.crypto||(typeof require==='function'?require('node:crypto').webcrypto:null);check(typeof api?.randomUUID==='function','crypto_unavailable');return api.randomUUID();}
+ function isRef(v){return v!==null&&typeof v==='object'&&!Array.isArray(v)&&Object.hasOwn(v,REF);}
+ function refOf(v){check(Object.keys(v).length===1&&uuid(v[REF]),'corrupt_repository');return v[REF];}
+ function collectRefs(value,out){if(Array.isArray(value)){for(const x of value)collectRefs(x,out);}else if(value!==null&&typeof value==='object'){if(isRef(value)){out.add(refOf(value));return out;}for(const k of Object.keys(value))collectRefs(value[k],out);}return out;}
+ function blobEntry(kind,data,owner){return Object.freeze({kind,data,owner,refs:kind==='o'?collectRefs(JSON.parse(data),new Set()):new Set()});}
+ function blobCache(db){let cache=blobCaches.get(db);if(!cache){cache=new Map();blobCaches.set(db,cache);}return cache;}
+ // Installs every read synchronously inside tx; done({rows,blobs}) runs inside the same transaction.
+ function loadOwner(tx,db,names,key,guard,done,fail){
+  const cache=blobCache(db),rows={},blobs=new Map();let pending=0,failed=false;
+  const stop=error=>{if(failed)return;failed=true;fail(error);};
+  const finish=()=>{if(pending!==0||failed)return;try{guard();done({rows,blobs});}catch(error){stop(error);}};
+  const need=id=>{if(blobs.has(id))return;const hit=cache.get(id);if(hit&&hit.owner===key){blobs.set(id,hit);for(const r of hit.refs)need(r);return;}
+   blobs.set(id,null);pending++;const request=tx.objectStore(BLOBS).get(id);request.onerror=()=>stop(Object.assign(Error('read'),{code:'storage_failed'}));
+   request.onsuccess=()=>{try{guard();const row=request.result;check(row&&typeof row==='object'&&Object.keys(row).length===4&&row.id===id&&row.ownerKey===key&&(row.kind==='s'||row.kind==='o')&&typeof row.data==='string','corrupt_repository');const entry=blobEntry(row.kind,row.data,key);blobs.set(id,entry);for(const r of entry.refs)need(r);pending--;finish();}catch(error){stop(error);}};};
+  for(const name of names){pending++;const request=tx.objectStore(name).get(key);request.onerror=()=>stop(Object.assign(Error('read'),{code:'storage_failed'}));
+   request.onsuccess=()=>{try{guard();rows[name]=request.result;if(STORES.includes(name))for(const r of collectRefs(request.result,new Set()))need(r);pending--;finish();}catch(error){stop(error);}};}
+ }
+ function hydrate(value,blobs){
+  if(Array.isArray(value))return value.map(x=>hydrate(x,blobs));if(value===null||typeof value!=='object')return value;
+  if(isRef(value)){const entry=blobs.get(refOf(value));check(entry,'corrupt_repository');return entry.kind==='s'?entry.data:hydrate(JSON.parse(entry.data),blobs);}
+  return Object.fromEntries(Object.keys(value).map(k=>[k,hydrate(value[k],blobs)]));
+ }
+ function dehydrate(record,key,known,added){
+  const put=(kind,data)=>{let id=known[kind].get(data);if(!id){id=blobId();known[kind].set(data,id);added.set(id,blobEntry(kind,data,key));}return {[REF]:id};};
+  const walk=(v,depth)=>{
+   if(typeof v==='string')return depth>0&&v.length>=STRING_MIN?put('s',v):v;if(v===null||typeof v!=='object')return v;
+   let out;if(Array.isArray(v))out=v.map(x=>walk(x,depth+1));else{check(!Object.hasOwn(v,REF),'corrupt_repository');out=Object.fromEntries(Object.keys(v).map(k=>[k,walk(v[k],depth+1)]));}
+   // Row-level granularity: a store's own fields (rows, retainedBases) stay in its row; large
+   // entries inside them are kept individually so an unchanged entry is never rewritten.
+   if(depth>1){const json=JSON.stringify(out);if(json.length>=OBJECT_MIN)return put('o',json);}return out;};
+  return walk(record,0);
+ }
+ // Writes changed owner rows physically, stores only new blobs and deletes blobs nothing reaches.
+ // Returns the cache update to apply once the transaction completes.
+ function writeOwner(tx,key,loaded,changes){
+  const known={s:new Map(),o:new Map()},added=new Map(),after={};
+  for(const [id,entry] of loaded.blobs)if(entry)known[entry.kind].set(entry.data,id);
+  for(const name of STORES){
+   if(!Object.hasOwn(changes,name)){after[name]=loaded.rows[name];continue;}
+   const next=changes[name];if(next===undefined){tx.objectStore(name).delete(key);after[name]=undefined;}
+   else{const physical=dehydrate(next,key,known,added);tx.objectStore(name).put(physical);after[name]=physical;}
+  }
+  const live=new Set(),visit=id=>{if(live.has(id))return;live.add(id);const entry=added.get(id)||loaded.blobs.get(id);check(entry,'corrupt_repository');for(const r of entry.refs)visit(r);};
+  for(const name of STORES)if(after[name]!==undefined)for(const id of collectRefs(after[name],new Set()))visit(id);
+  for(const [id,entry] of added)if(live.has(id))tx.objectStore(BLOBS).put({id,ownerKey:key,kind:entry.kind,data:entry.data});
+  for(const id of loaded.blobs.keys())if(!live.has(id))tx.objectStore(BLOBS).delete(id);
+  const entries=new Map();for(const id of live)entries.set(id,added.get(id)||loaded.blobs.get(id));return {entries,physical:JSON.stringify(STORES.map(n=>after[n]??null))};
+ }
+ function settleCache(db,key,entries){const cache=blobCache(db);for(const [id,entry] of cache)if(entry.owner===key&&!entries.has(id))cache.delete(id);for(const [id,entry] of entries)if(entry)cache.set(id,entry);}
  function schema(db,transaction,names){
   check(db.objectStoreNames.length===names.length&&names.every(n=>db.objectStoreNames.contains(n)),'unsupported_repository_schema');
-  for(const name of names){const store=transaction.objectStore(name);check(store&&store.keyPath==='ownerKey'&&store.autoIncrement===false&&store.indexNames.length===0,'unsupported_repository_schema');}
+  for(const name of names){const store=transaction.objectStore(name);check(store&&store.keyPath===(name===BLOBS?'id':'ownerKey')&&store.autoIncrement===false&&store.indexNames.length===0,'unsupported_repository_schema');}
  }
  function openDatabase(indexedDB,guard=()=>{}){
   return new Promise((resolve,reject)=>{let request,settled=false,problem=null;
@@ -1973,11 +2027,13 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
     guard();const db=request.result;
     if(event.oldVersion===0){check(db.objectStoreNames.length===0,'unsupported_repository_schema');for(const name of ALL_STORES)db.createObjectStore(name,{keyPath:'ownerKey',autoIncrement:false});}
     else if(event.oldVersion===1){schema(db,request.transaction,STORES);db.createObjectStore('localRemovals',{keyPath:'ownerKey',autoIncrement:false});}
+    else if(event.oldVersion===2)schema(db,request.transaction,ALL_STORES);
     else raise('unsupported_repository_schema');
+    db.createObjectStore(BLOBS,{keyPath:'id',autoIncrement:false});
    }catch(error){problem=error;try{request.transaction.abort()}catch(_){}denied(error)}};
    request.onblocked=()=>denied(Object.assign(Error('blocked'),{code:'storage_blocked'}));
    request.onerror=()=>denied(problem||Object.assign(Error('open'),{code:request.error?.name==='VersionError'?'unsupported_repository_schema':'storage_failed'}));
-   request.onsuccess=()=>{const db=request.result;if(settled){db.close();return}try{guard();check(db.version===DB_VERSION,'unsupported_repository_schema');check(db.objectStoreNames.length===ALL_STORES.length&&ALL_STORES.every(name=>db.objectStoreNames.contains(name)),'unsupported_repository_schema');schema(db,db.transaction(ALL_STORES,'readonly'),ALL_STORES);settled=true;resolve(db)}catch(error){db.close();denied(error)}};
+   request.onsuccess=()=>{const db=request.result;if(settled){db.close();return}try{guard();check(db.version===DB_VERSION,'unsupported_repository_schema');check(db.objectStoreNames.length===ALL_STORES.length+1&&[...ALL_STORES,BLOBS].every(name=>db.objectStoreNames.contains(name)),'unsupported_repository_schema');schema(db,db.transaction([...ALL_STORES,BLOBS],'readonly'),[...ALL_STORES,BLOBS]);settled=true;resolve(db)}catch(error){db.close();denied(error)}};
   });
  }
  function validateRemovalRecord(row,key,ownerKeyFor,validateControl){
@@ -2173,28 +2229,28 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
   }
   // All requests are installed synchronously. No await occurs inside an IDB
   // transaction, including validation/atomic comparison/owner-specific removal.
-  function nativeTransaction(mutator,allowAbsent=false,expected){
+  // Blob ids are immutable, so identical physical rows mean identical logical rows: comparisons
+  // and re-validation of an unchanged bundle use the small physical text (Claude, 7 Dec 2026).
+  let validPhysical=null;
+  function nativeTransaction(mutator,allowAbsent=false,expected,expectedPhysical){
    guard();return new Promise((resolve,reject)=>{
-    let tx,bundle={},result,problem=null,remaining=ALL_STORES.length,removal;
+    let tx,bundle={},result,problem=null,removal,entries=null,loadedBlobs=null,physical=null;
     function abort(error){problem=error;try{tx.abort();}catch(_){} }
     try{
-     guard();tx=db.transaction(ALL_STORES,mutator?'readwrite':'readonly');
+     guard();tx=db.transaction([...ALL_STORES,BLOBS],mutator?'readwrite':'readonly');
      tx.onerror=()=>{};tx.onabort=()=>reject(problem||Object.assign(Error('transaction'),{code:'storage_failed'}));
-     tx.oncomplete=()=>{try{guard();resolve({bundle,result});}catch(e){reject(e);}};
-     for(const name of ALL_STORES){
-      guard();const request=tx.objectStore(name).get(ownerKey);
-      request.onerror=()=>abort(Object.assign(Error('read'),{code:'storage_failed'}));
-      request.onsuccess=()=>{
-       try{
-        guard();if(name==='localRemovals')removal=request.result;else bundle[name]=request.result;remaining--;if(remaining!==0)return;try{removalFence(removal,ownerKey,{capture:bound,ownerKeyFor,validateControl:options.validateControl})}catch(error){stopped=true;throw error}
-        validateBundle(bundle,allowAbsent);
-        if(expected)check(same(snapshot(bundle),snapshot(expected)),'snapshot_changed');
-        if(mutator){const before=STORES.map(n=>bundle[n]===undefined?null:detached(bundle[n]));result=mutator(bundle);guard();validateBundle(bundle,true);
-         STORES.forEach((n,i)=>{guard();if(bundle[n]===undefined){if(before[i]!==null)tx.objectStore(n).delete(ownerKey);}else if(before[i]===null||JSON.stringify(before[i])!==JSON.stringify(bundle[n]))tx.objectStore(n).put(bundle[n]);});
-        }
-       }catch(e){abort(e);}
-      };
-     }
+     tx.oncomplete=()=>{try{guard();settleCache(db,ownerKey,entries||loadedBlobs);resolve({bundle,result,physical});}catch(e){reject(e);}};
+     loadOwner(tx,db,ALL_STORES,ownerKey,guard,loaded=>{
+      loadedBlobs=loaded.blobs;removal=loaded.rows.localRemovals;for(const name of STORES)bundle[name]=loaded.rows[name]===undefined?undefined:hydrate(loaded.rows[name],loaded.blobs);
+      try{removalFence(removal,ownerKey,{capture:bound,ownerKeyFor,validateControl:options.validateControl})}catch(error){stopped=true;throw error}
+      physical=JSON.stringify(STORES.map(n=>loaded.rows[n]??null));
+      if(validPhysical!==allowAbsent+physical){validateBundle(bundle,allowAbsent);validPhysical=allowAbsent+physical;}
+      if(expected&&!(expectedPhysical!==undefined&&expectedPhysical===physical))check(same(snapshot(bundle),snapshot(expected)),'snapshot_changed');
+      if(mutator){const before=STORES.map(n=>bundle[n]===undefined?null:detached(bundle[n]));result=mutator(bundle);guard();validateBundle(bundle,true);
+       const changes={};STORES.forEach((n,i)=>{guard();if(bundle[n]===undefined){if(before[i]!==null)changes[n]=undefined;}else if(before[i]===null||JSON.stringify(before[i])!==JSON.stringify(bundle[n]))changes[n]=bundle[n];});
+       const written=writeOwner(tx,ownerKey,loaded,changes);entries=written.entries;physical=written.physical;validPhysical=true+physical;
+      }
+     },abort);
     }catch(e){if(tx)abort(e);else reject(e);}
    });
   }
@@ -2204,12 +2260,12 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
   async function transaction(mutator,allowAbsent=false){
    guard();const initial=await nativeTransaction(null,allowAbsent);guard();
    await verifyHashes(initial.bundle,guard);
-   guard();const checked=await nativeTransaction(mutator,allowAbsent,initial.bundle);guard();return checked;
+   guard();const checked=await nativeTransaction(mutator,allowAbsent,initial.bundle,initial.physical);guard();return checked;
   }
   async function mutate(work,allowAbsent=false){
    guard();const committed=await transaction(work,allowAbsent);guard();
    let readback;try{readback=await transaction(null,true);}catch(e){if(e.code==='stale_context')throw e;raise('readback_failed');}guard();
-   for(const n of STORES)check(same(committed.bundle[n]??null,readback.bundle[n]??null),'readback_failed');
+   if(!(committed.physical!==null&&committed.physical===readback.physical))for(const n of STORES)check(same(committed.bundle[n]??null,readback.bundle[n]??null),'readback_failed');
    return committed.result;
   }
   const lockName=()=>DB+':owner:'+ownerKey;
@@ -2413,10 +2469,17 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
    check(uuid(rows.ownerStates.instanceId)&&integer(rows.leases.generation),'removal_scope_changed');return {instanceId:rows.ownerStates.instanceId,leaseGeneration:rows.leases.generation};
   }
   function transaction(key,names,write,guard,change){
-   guard();return new Promise((resolve,reject)=>{let tx,remaining=names.length,rows={},problem,result;
+   guard();return new Promise((resolve,reject)=>{let tx,rows={},problem,result,entries=null,loadedBlobs=null;
+    const owned=names.some(name=>STORES.includes(name));check(!owned||STORES.every(name=>names.includes(name)),'removal_scope_changed');
     function abort(error){problem=error;try{tx.abort()}catch(_){}}
-    try{tx=db.transaction(names,write?'readwrite':'readonly');tx.onerror=()=>{};tx.onabort=()=>reject(problem||Object.assign(Error('transaction'),{code:'storage_failed'}));tx.oncomplete=()=>{try{guard();resolve({rows,result})}catch(error){reject(error)}};
-     for(const name of names){const request=tx.objectStore(name).get(key);request.onerror=()=>abort(Object.assign(Error('read'),{code:'storage_failed'}));request.onsuccess=()=>{try{guard();rows[name]=request.result;if(--remaining)return;if(change)result=change(rows,tx);guard()}catch(error){abort(error)}}}
+    try{tx=db.transaction(owned?[...names,BLOBS]:names,write?'readwrite':'readonly');tx.onerror=()=>{};tx.onabort=()=>reject(problem||Object.assign(Error('transaction'),{code:'storage_failed'}));tx.oncomplete=()=>{try{guard();if(owned)settleCache(db,key,entries||loadedBlobs);resolve({rows,result})}catch(error){reject(error)}};
+     loadOwner(tx,db,names,key,guard,loaded=>{
+      loadedBlobs=loaded.blobs;for(const name of names)rows[name]=loaded.rows[name]===undefined||!STORES.includes(name)?loaded.rows[name]:hydrate(loaded.rows[name],loaded.blobs);
+      if(!change)return;
+      // Owner rows are only ever deleted here; their blobs go with them in the same transaction.
+      const deleted={},view={objectStore(name){if(!STORES.includes(name))return tx.objectStore(name);return {delete(k){check(k===key,'removal_scope_changed');deleted[name]=undefined;}};}};
+      result=change(rows,view);guard();if(Object.keys(deleted).length)entries=writeOwner(tx,key,loaded,deleted).entries;
+     },abort);
     }catch(error){if(tx)abort(error);else reject(error)}
    });
   }
@@ -2794,7 +2857,7 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
   return {encodeGeneration,verifyGeneration,verifyCausalMembership,frameDescriptor,readDescriptor,serializePhysical};
  }
  function create({contract,contextPort,ownerKeyFor,sha256Bytes,capabilityGate,io}={}){
-  const codec=createCodec({contract,sha256Bytes}),tokens=new WeakMap(),bundles=new WeakMap(),cache=new Map(),staged=new Map(),verifiedHeads=new Map();let remembered=null,boundCapture=null,contraryAnchor=null,contraryHead=null;
+  const codec=createCodec({contract,sha256Bytes}),tokens=new WeakMap(),bundles=new WeakMap(),cache=new Map(),staged=new Map(),verifiedHeads=new Map(),verifiedCausal=new Map();let remembered=null,boundCapture=null,contraryAnchor=null,contraryHead=null;
   const copy=value=>JSON.parse(new TextDecoder().decode(contract.encode(value))),same=(a,b)=>equalBytes(contract.encode(a),contract.encode(b));
   const transportMode=io?.mode,bindingFields=['proofDigest','endpoint','projectId','runtimeVersion','apiVersion','ingress'];
   const transportBinding=transportMode==='admitted-real'&&io.binding?copy(io.binding):null;
@@ -2828,11 +2891,14 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
   async function stable(token,expected){const latest=await probe(token,expected.head);check(same(latest,expected),'generation_changed');return latest;}
   const admitLimits=attempt(async({capture})=>{const bound=captureOf(capture),admitted=await admission(bound),handle=Object.freeze({});tokens.set(handle,{capture:bound,admission:admitted.value,limits:admitted.limits,pin:copy(admitted.pin)});guard(bound);return handle;});
   async function tokenFor(capture){return tokens.get(take(await admitLimits({capture})));}
-  async function causal(token,base){for(const row of Object.values(base.records))if(row.value===null){const baseHead=row.tombstone?.baseHead;check(baseHead,'causal_history_required');contract.validateHead(baseHead);check(baseHead.ownerKey===base.head.ownerKey&&baseHead.instanceId===base.head.instanceId&&baseHead.revision<base.head.revision,'invalid_causal_head');const evidence=await call(token,'readCausal',{instanceId:base.head.instanceId,head:base.head,recordKey:row.key,baseHead});
+  async function causal(token,base){for(const row of Object.values(base.records))if(row.value===null){const baseHead=row.tombstone?.baseHead;check(baseHead,'causal_history_required');contract.validateHead(baseHead);check(baseHead.ownerKey===base.head.ownerKey&&baseHead.instanceId===base.head.instanceId&&baseHead.revision<base.head.revision,'invalid_causal_head');const proven=verifiedCausal.get(token.capture.ownerKey)||[];if(proven.some(entry=>entry.recordKey===row.key&&same(entry.baseHead,baseHead)))continue;const evidence=await call(token,'readCausal',{instanceId:base.head.instanceId,head:base.head,recordKey:row.key,baseHead});
     // This trusted authenticated route performs committed-head/receipt lookup;
     // caller-uploaded receipt-shaped objects never enter a private read bundle.
     exact({...evidence,parts:[]},['schemaVersion','recordKey','baseHead','receipt','manifest','record','parts']);check(evidence.schemaVersion===1&&evidence.recordKey===row.key&&same(evidence.baseHead,baseHead),'causal_evidence_mismatch');contract.validateReceipt(evidence.receipt);check(evidence.receipt.outcome==='committed'&&same(evidence.receipt.committedHead,baseHead)&&evidence.receipt.operationId===baseHead.lastOperationId,'causal_commitment_missing');
     take(await codec.verifyCausalMembership({head:baseHead,manifest:evidence.manifest,recordKey:row.key,record:evidence.record,parts:evidence.parts,limits:token.limits,resolvePart:reference=>call(token,'readPart',{instanceId:baseHead.instanceId,head:baseHead,id:reference.id,digest:reference.digest}).then(ok)}));guard(token.capture);
+    // A committed Head and the record it held are immutable: once proven in this session the
+    // same deletion is not re-read on every sync (Claude, 7 Dec 2026).
+    if(proven.length>=4096)proven.shift();proven.push({recordKey:row.key,baseHead:copy(baseHead)});verifiedCausal.set(token.capture.ownerKey,proven);
    }}
   // Batched transport (Claude, 3 Nov 2026): when the io offers it, parts travel in
   // request-sized batches and a committed graph is read in pages. Every byte is still
@@ -10058,14 +10124,17 @@ ShuffleView.register('profile-account',()=>({title:uiText('account.section'),htm
     var detail = st && !syncStates[st.state] && typeof st.code === 'string' && st.code ? ' <span class="hint">' + label('account.sync.code', { code: st.code }) + '</span>' : '';
     return '<div class="account-sync"><h3>' + label('account.sync.title') + '</h3><p role="status">' + label(key) + detail + '</p><p class="hint">' + label('account.sync.explain') + '</p><div class="account-actions">' + button('account.sync.now', 'syncNow()', syncBusy || (st && st.state === 'working') ? 'disabled' : '') + '</div></div>';
   }
-  function rerender() { if (typeof root.render === 'function') root.render(); }
+  // On the account page the visible markup is the presented frame, so a fetched comparison or a
+  // new status only appeared after leaving and returning; rebuild the frame (Claude, 7 Dec 2026).
+  function rerender() { var op = operation; if (current(op) && op.kind === 'entry' && op.pageRoute && op.pageMarkup) { entry(op).catch(function () {}); return; } if (typeof root.render === 'function') root.render(); }
   async function syncNow() {
     configured(); var context = root.accountContextView?.(), s = syncPort(context); if (!s || syncBusy) return failure('stale_context');
     syncBusy = true; try { var result = await s.now(context.capture); if (!result?.ok) ports.notice(text('account.sync.failed')); return result; } finally { syncBusy = false; rerender(); }
   }
-  // After a choice the binding is replaced; one requested synchronization starts the first
-  // upload instead of waiting for the next opening or reconnection (Claude, 4 Dec 2026).
-  function followUpSync() { root.setTimeout?.(function () { var c = root.accountContextView?.(), s2 = syncPort(c); if (s2 && !syncBusy) s2.now(c.capture); }, 1500); }
+  // After a choice the account binding is replaced, but the running synchronization keeps the
+  // previous one until the app opens again ('stale_context', seen 5 and 7 Dec 2026). The app is
+  // reopened, which synchronizes on opening (Claude, 7 Dec 2026).
+  function reopenAfterChoice() { root.setTimeout?.(function () { root.location?.reload?.(); }, 1500); }
   async function compareSync() {
     configured(); var context = root.accountContextView?.(), s = syncPort(context); if (!s || syncBusy) return failure('stale_context');
     syncBusy = true; rerender();
@@ -10075,7 +10144,7 @@ ShuffleView.register('profile-account',()=>({title:uiText('account.section'),htm
   async function chooseSync(choice) {
     configured(); var context = root.accountContextView?.(), s = syncPort(context); if (!s || syncBusy || !syncChoice || !sameCapture(syncChoice.capture, context.capture) || ['device','cloud'].indexOf(choice) === -1) return failure('stale_context');
     syncBusy = true; rerender();
-    try { var result = await s.confirm({ capture: syncChoice.capture, preview: syncChoice.preview, choice: choice }); if (!result?.ok) { ports.notice(text('account.sync.chooseFailed')); return result; } syncChoice = null; ports.notice(text(choice === 'device' ? 'account.sync.choseDevice' : 'account.sync.choseCloud')); followUpSync(); return result; }
+    try { var result = await s.confirm({ capture: syncChoice.capture, preview: syncChoice.preview, choice: choice }); if (!result?.ok) { ports.notice(text('account.sync.chooseFailed')); return result; } syncChoice = null; ports.notice(text(choice === 'device' ? 'account.sync.choseDevice' : 'account.sync.choseCloud')); reopenAfterChoice(); return result; }
     finally { syncBusy = false; rerender(); }
   }
   function conflictPort(context) { var s = syncPort(context); return s && s.conflicts && typeof s.conflicts.preview === 'function' ? s : null; }
@@ -10321,7 +10390,7 @@ ShuffleView.register('profile-account',()=>({title:uiText('account.section'),htm
     if (ports) { var closed=await beforeClose(); if(!closed?.ok)return closed; } ports=input; return ok(null);
   }
   function controlAction(fn){return function(){var admitted=ports?.beginControlAction?.();if(admitted?.ok===false)return admitted;try{var result=fn.apply(this,arguments);return result&&typeof result.then==='function'?Promise.resolve(result).catch(error=>failure(error?.code||'binding_unavailable')):result}catch(error){return failure(error?.code||'binding_unavailable')}}}
-  root.ShuffleAccountUI=Object.freeze({bind:bind,beforeClose:beforeClose,renderAccountSection:renderAccountSection,openEntry:controlAction(openAccountEntry),openAdoption:controlAction(openAccountAdoption),confirmExportSaved:controlAction(confirmAccountExportSaved),page:page,currentDecisionDialog:currentDecisionDialog,
+  root.ShuffleAccountUI=Object.freeze({bind:bind,beforeClose:beforeClose,renderAccountSection:renderAccountSection,openEntry:controlAction(openAccountEntry),openAdoption:controlAction(openAccountAdoption),confirmExportSaved:controlAction(confirmAccountExportSaved),page:page,refresh:rerender,currentDecisionDialog:currentDecisionDialog,
     submit:controlAction(submit),oauth:controlAction(oauth),choose:controlAction(choose),cancel:controlAction(cancel),handleReturn:controlAction(handleReturn),requestVerification:controlAction(requestVerification),requestExport:controlAction(requestExport),exportSaved:controlAction(exportSaved),resumeAfterExport:controlAction(resumeAfterExport),
     openPassword:controlAction(openPassword),openRemoval:controlAction(openRemoval),confirmRemoval:controlAction(confirmRemoval),logout:controlAction(logout),recoverOriginal:controlAction(recoverOriginal),syncNow:controlAction(syncNow),compareSync:controlAction(compareSync),chooseSync:controlAction(chooseSync),reviewConflicts:controlAction(reviewConflicts),pickConflict:controlAction(pickConflict),pickAllConflicts:controlAction(pickAllConflicts),applyConflicts:controlAction(applyConflicts),cancelConflicts:controlAction(cancelConflicts)});
 })(globalThis);
@@ -10582,7 +10651,7 @@ const accountRuntime = (() => {
    syncRuntime=ShuffleSyncIntegration.create({config:ShuffleSyncConfig,contextPort,writerPolicy:c=>controller?controller.writerPolicy(c):fail('sync_writer_unavailable'),currentView:()=>view,ownerKeyFor:ShuffleAccountModel.ownerKey,validateControl:ShuffleAccountModel.validateControl,
     repositoryModule:globalThis.ShuffleSyncRepository,gameModule:globalThis.ShuffleSyncGame,indexedDB:globalThis.indexedDB,lockPort:navigator.locks,storage,validate:ShuffleStorage.validate,
     headPort:net.headPort,namedPort:syncPorts.namedPort,cloud:net.cloud,mergeModule:globalThis.ShuffleSyncMerge,engineModule:globalThis.ShuffleSyncEngine,choiceModule:globalThis.ShuffleSyncChoice,onPrivateGate:installGate,onInstalled:refreshInstalled,sourcePort:{read:args=>controller?controller.readAssociationSource(args):fail('stale_context')},
-    contract:syncContract,events:globalThis,document,onStatus:status=>{syncStatus=status;if(ready&&typeof page!=='undefined'&&page==='Profile'&&!dialog.open)render()}});
+    contract:syncContract,events:globalThis,document,onStatus:status=>{const shown=syncStatus?syncStatus.state+'|'+(syncStatus.code||''):null;syncStatus=status;if(!ready)return;/* The account page shows the status too; refreshed only when the shown state changes (Claude, 7 Dec 2026). */if(['sign-in','profile-account'].includes(ShuffleShell.current()?.name)){if(shown!==(status?status.state+'|'+(status.code||''):null))ShuffleAccountUI.refresh?.()}else if(typeof page!=='undefined'&&page==='Profile'&&!dialog.open)render()}});
    syncNet=net;
    const tabs=ShuffleAccountContext.createTabCoordinator({locks:navigator.locks,channel:accountChannel(),clock});
    tabs.subscribe(event=>{if(event.type==='prepare')paused=true;return ok(null)});

@@ -1974,45 +1974,59 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
  function blobCache(db){let cache=blobCaches.get(db);if(!cache){cache=new Map();blobCaches.set(db,cache);}return cache;}
  // Installs every read synchronously inside tx; done({rows,blobs}) runs inside the same transaction.
  function loadOwner(tx,db,names,key,guard,done,fail){
-  const cache=blobCache(db),rows={},blobs=new Map();let pending=0,failed=false;
+  const cache=blobCache(db),rows={},blobs=new Map(),texts={},refs={};let pending=0,failed=false;
   const stop=error=>{if(failed)return;failed=true;fail(error);};
-  const finish=()=>{if(pending!==0||failed)return;try{guard();done({rows,blobs});}catch(error){stop(error);}};
+  const finish=()=>{if(pending!==0||failed)return;try{guard();done({rows,blobs,texts,refs,physical:'['+STORES.map(n=>texts[n]??'null').join(',')+']'});}catch(error){stop(error);}};
   const need=id=>{if(blobs.has(id))return;const hit=cache.get(id);if(hit&&hit.owner===key){blobs.set(id,hit);for(const r of hit.refs)need(r);return;}
    blobs.set(id,null);pending++;const request=tx.objectStore(BLOBS).get(id);request.onerror=()=>stop(Object.assign(Error('read'),{code:'storage_failed'}));
    request.onsuccess=()=>{try{guard();const row=request.result;check(row&&typeof row==='object'&&Object.keys(row).length===4&&row.id===id&&row.ownerKey===key&&(row.kind==='s'||row.kind==='o')&&typeof row.data==='string','corrupt_repository');const entry=blobEntry(row.kind,row.data,key);blobs.set(id,entry);for(const r of entry.refs)need(r);pending--;finish();}catch(error){stop(error);}};};
   for(const name of names){pending++;const request=tx.objectStore(name).get(key);request.onerror=()=>stop(Object.assign(Error('read'),{code:'storage_failed'}));
-   request.onsuccess=()=>{try{guard();rows[name]=request.result;if(STORES.includes(name))for(const r of collectRefs(request.result,new Set()))need(r);pending--;finish();}catch(error){stop(error);}};}
+   request.onsuccess=()=>{try{guard();rows[name]=request.result;if(STORES.includes(name)){if(request.result!==undefined)texts[name]=JSON.stringify(request.result);refs[name]=collectRefs(request.result,new Set());for(const r of refs[name])need(r);}pending--;finish();}catch(error){stop(error);}};}
  }
- function hydrate(value,blobs){
-  if(Array.isArray(value))return value.map(x=>hydrate(x,blobs));if(value===null||typeof value!=='object')return value;
-  if(isRef(value)){const entry=blobs.get(refOf(value));check(entry,'corrupt_repository');return entry.kind==='s'?entry.data:hydrate(JSON.parse(entry.data),blobs);}
-  return Object.fromEntries(Object.keys(value).map(k=>[k,hydrate(value[k],blobs)]));
+ // Rows read from IndexedDB are private copies, so references are replaced where they are instead
+ // of rebuilding every object; a row without references is used as read (Claude, 9 Dec 2026).
+ // Read-only transactions share one frozen copy of each stored entry (ids are immutable);
+ // writing transactions get private copies they may change.
+ const frozenEntries=new WeakMap();
+ function deepFreeze(value){if(value!==null&&typeof value==='object'&&!Object.isFrozen(value)){Object.freeze(value);for(const k of Object.keys(value))deepFreeze(value[k]);}return value;}
+ function hydrate(value,blobs,shared=false){
+  if(value===null||typeof value!=='object')return value;
+  if(isRef(value)){const entry=blobs.get(refOf(value));check(entry,'corrupt_repository');if(entry.kind==='s')return entry.data;
+   if(shared){let frozen=frozenEntries.get(entry);if(frozen===undefined){const parsed=JSON.parse(entry.data);frozen=deepFreeze(entry.refs.size?hydrate(parsed,blobs,false):parsed);frozenEntries.set(entry,frozen);}return frozen;}
+   const parsed=JSON.parse(entry.data);return entry.refs.size?hydrate(parsed,blobs,false):parsed;}
+  if(Array.isArray(value)){for(let i=0;i<value.length;i++){const v=value[i];if(v!==null&&typeof v==='object'){const h=hydrate(v,blobs,shared);if(h!==v)value[i]=h;}}return value;}
+  for(const k of Object.keys(value)){const v=value[k];if(v!==null&&typeof v==='object'){const h=hydrate(v,blobs,shared);if(h!==v)value[k]=h;}}return value;
  }
+ function hydrateRow(loaded,name,shared=false){const row=loaded.rows[name];return row===undefined||!loaded.refs[name]?.size?row:hydrate(row,loaded.blobs,shared);}
  function dehydrate(record,key,known,added){
-  const put=(kind,data)=>{let id=known[kind].get(data);if(!id){id=blobId();known[kind].set(data,id);added.set(id,blobEntry(kind,data,key));}return {[REF]:id};};
+  const put=(kind,data)=>{let id=known[kind].get(data);if(!id){id=blobId();known[kind].set(data,id);added.set(id,blobEntry(kind,data,key));}const ref={[REF]:id};return [ref,JSON.stringify(ref).length];};
+  // Each node's JSON length is summed from its children instead of re-serializing every subtree
+  // at every level; the same nodes are kept apart as before (Claude, 9 Dec 2026).
   const walk=(v,depth)=>{
-   if(typeof v==='string')return depth>0&&v.length>=STRING_MIN?put('s',v):v;if(v===null||typeof v!=='object')return v;
-   let out;if(Array.isArray(v))out=v.map(x=>walk(x,depth+1));else{check(!Object.hasOwn(v,REF),'corrupt_repository');out=Object.fromEntries(Object.keys(v).map(k=>[k,walk(v[k],depth+1)]));}
+   if(typeof v==='string')return depth>0&&v.length>=STRING_MIN?put('s',v):[v,JSON.stringify(v).length];if(v===null||typeof v!=='object')return [v,JSON.stringify(v).length];
+   let out,length;
+   if(Array.isArray(v)){out=new Array(v.length);length=2+Math.max(0,v.length-1);for(let i=0;i<v.length;i++){const [x,n]=walk(v[i],depth+1);out[i]=x;length+=n;}}
+   else{check(!Object.hasOwn(v,REF),'corrupt_repository');const keys=Object.keys(v),entries=new Array(keys.length);length=2+Math.max(0,keys.length-1);for(let i=0;i<keys.length;i++){const [x,n]=walk(v[keys[i]],depth+1);entries[i]=[keys[i],x];length+=JSON.stringify(keys[i]).length+1+n;}out=Object.fromEntries(entries);}
    // Row-level granularity: a store's own fields (rows, retainedBases) stay in its row; large
    // entries inside them are kept individually so an unchanged entry is never rewritten.
-   if(depth>1){const json=JSON.stringify(out);if(json.length>=OBJECT_MIN)return put('o',json);}return out;};
-  return walk(record,0);
+   if(depth>1&&length>=OBJECT_MIN)return put('o',JSON.stringify(out));return [out,length];};
+  return walk(record,0)[0];
  }
  // Writes changed owner rows physically, stores only new blobs and deletes blobs nothing reaches.
  // Returns the cache update to apply once the transaction completes.
- function writeOwner(tx,key,loaded,changes){
-  const known={s:new Map(),o:new Map()},added=new Map(),after={};
-  for(const [id,entry] of loaded.blobs)if(entry)known[entry.kind].set(entry.data,id);
+ function knownBlobs(loaded){const known={s:new Map(),o:new Map()};for(const [id,entry] of loaded.blobs)if(entry)known[entry.kind].set(entry.data,id);return known;}
+ // changes holds each changed store's physical row (already dehydrated) or undefined to delete it;
+ // unchanged stores keep their stored rows and references.
+ function writeOwner(tx,key,loaded,changes,added=new Map()){
+  const texts={},live=new Set(),visit=id=>{if(live.has(id))return;live.add(id);const entry=added.get(id)||loaded.blobs.get(id);check(entry,'corrupt_repository');for(const r of entry.refs)visit(r);};
   for(const name of STORES){
-   if(!Object.hasOwn(changes,name)){after[name]=loaded.rows[name];continue;}
-   const next=changes[name];if(next===undefined){tx.objectStore(name).delete(key);after[name]=undefined;}
-   else{const physical=dehydrate(next,key,known,added);tx.objectStore(name).put(physical);after[name]=physical;}
+   if(!Object.hasOwn(changes,name)){texts[name]=loaded.texts[name];for(const id of loaded.refs[name]||[])visit(id);continue;}
+   const physical=changes[name];if(physical===undefined){tx.objectStore(name).delete(key);continue;}
+   tx.objectStore(name).put(physical);texts[name]=JSON.stringify(physical);for(const id of collectRefs(physical,new Set()))visit(id);
   }
-  const live=new Set(),visit=id=>{if(live.has(id))return;live.add(id);const entry=added.get(id)||loaded.blobs.get(id);check(entry,'corrupt_repository');for(const r of entry.refs)visit(r);};
-  for(const name of STORES)if(after[name]!==undefined)for(const id of collectRefs(after[name],new Set()))visit(id);
   for(const [id,entry] of added)if(live.has(id))tx.objectStore(BLOBS).put({id,ownerKey:key,kind:entry.kind,data:entry.data});
   for(const id of loaded.blobs.keys())if(!live.has(id))tx.objectStore(BLOBS).delete(id);
-  const entries=new Map();for(const id of live)entries.set(id,added.get(id)||loaded.blobs.get(id));return {entries,physical:JSON.stringify(STORES.map(n=>after[n]??null))};
+  const entries=new Map();for(const id of live)entries.set(id,added.get(id)||loaded.blobs.get(id));return {entries,physical:'['+STORES.map(n=>texts[n]??'null').join(',')+']'};
  }
  function settleCache(db,key,entries){const cache=blobCache(db);for(const [id,entry] of cache)if(entry.owner===key&&!entries.has(id))cache.delete(id);for(const [id,entry] of entries)if(entry)cache.set(id,entry);}
  function schema(db,transaction,names){
@@ -2231,8 +2245,8 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
   // transaction, including validation/atomic comparison/owner-specific removal.
   // Blob ids are immutable, so identical physical rows mean identical logical rows: comparisons
   // and re-validation of an unchanged bundle use the small physical text (Claude, 7 Dec 2026).
-  let validPhysical=null;
-  function nativeTransaction(mutator,allowAbsent=false,expected,expectedPhysical){
+  let validPhysical=null,readCache=null;
+  function nativeTransaction(mutator,allowAbsent=false,expected,expectedPhysical,peek=false){
    guard();return new Promise((resolve,reject)=>{
     let tx,bundle={},result,problem=null,removal,entries=null,loadedBlobs=null,physical=null;
     function abort(error){problem=error;try{tx.abort();}catch(_){} }
@@ -2241,14 +2255,17 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
      tx.onerror=()=>{};tx.onabort=()=>reject(problem||Object.assign(Error('transaction'),{code:'storage_failed'}));
      tx.oncomplete=()=>{try{guard();settleCache(db,ownerKey,entries||loadedBlobs);resolve({bundle,result,physical});}catch(e){reject(e);}};
      loadOwner(tx,db,ALL_STORES,ownerKey,guard,loaded=>{
-      loadedBlobs=loaded.blobs;removal=loaded.rows.localRemovals;for(const name of STORES)bundle[name]=loaded.rows[name]===undefined?undefined:hydrate(loaded.rows[name],loaded.blobs);
+      loadedBlobs=loaded.blobs;removal=loaded.rows.localRemovals;physical=loaded.physical;
       try{removalFence(removal,ownerKey,{capture:bound,ownerKeyFor,validateControl:options.validateControl})}catch(error){stopped=true;throw error}
-      physical=JSON.stringify(STORES.map(n=>loaded.rows[n]??null));
+      if(peek&&!mutator)return;for(const name of STORES)bundle[name]=hydrateRow(loaded,name,!mutator);
       if(validPhysical!==allowAbsent+physical){validateBundle(bundle,allowAbsent);validPhysical=allowAbsent+physical;}
       if(expected&&!(expectedPhysical!==undefined&&expectedPhysical===physical))check(same(snapshot(bundle),snapshot(expected)),'snapshot_changed');
-      if(mutator){const before=STORES.map(n=>bundle[n]===undefined?null:detached(bundle[n]));result=mutator(bundle);guard();validateBundle(bundle,true);
-       const changes={};STORES.forEach((n,i)=>{guard();if(bundle[n]===undefined){if(before[i]!==null)changes[n]=undefined;}else if(before[i]===null||JSON.stringify(before[i])!==JSON.stringify(bundle[n]))changes[n]=bundle[n];});
-       const written=writeOwner(tx,ownerKey,loaded,changes);entries=written.entries;physical=written.physical;validPhysical=true+physical;
+      if(mutator){result=mutator(bundle);guard();validateBundle(bundle,true);
+       // A store changed exactly when its physical form changed: content already stored keeps its
+       // id, so comparing the small physical rows replaces copying the whole bundle (Claude, 9 Dec 2026).
+       const known=knownBlobs(loaded),added=new Map(),changes={};
+       for(const n of STORES){guard();if(bundle[n]===undefined){if(loaded.texts[n]!==undefined)changes[n]=undefined;continue;}const next=dehydrate(bundle[n],ownerKey,known,added);if(JSON.stringify(next)!==loaded.texts[n])changes[n]=next;}
+       const written=writeOwner(tx,ownerKey,loaded,changes,added);entries=written.entries;physical=written.physical;validPhysical=true+physical;
       }
      },abort);
     }catch(e){if(tx)abort(e);else reject(e);}
@@ -2332,7 +2349,11 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
    return {compacted:true,before,after:JSON.stringify([b.recovery.rows,b.journals.rows,b.operations.rows]).length};
   }
   const repo={
-   read(){return safely(async()=>{guard();const read=await transaction();guard();return view(read.bundle);});},
+   read(){return safely(async()=>{
+    // An exact physical state already read and verified in this session is served from its view;
+    // one transaction still confirms the state is current (Claude, 9 Dec 2026).
+    guard();const peeked=await nativeTransaction(null,false,undefined,undefined,true);guard();if(readCache&&peeked.physical===readCache.physical)return JSON.parse(readCache.text);
+    const read=await transaction();guard();const value=view(read.bundle);readCache={physical:read.physical,text:JSON.stringify(value)};return value;});},
    async withGameLock({capture}={},work){
     try{
      captured(capture);check(typeof work==='function','invalid_work');check(!active,'lock_reentry');
@@ -2474,7 +2495,7 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
     function abort(error){problem=error;try{tx.abort()}catch(_){}}
     try{tx=db.transaction(owned?[...names,BLOBS]:names,write?'readwrite':'readonly');tx.onerror=()=>{};tx.onabort=()=>reject(problem||Object.assign(Error('transaction'),{code:'storage_failed'}));tx.oncomplete=()=>{try{guard();if(owned)settleCache(db,key,entries||loadedBlobs);resolve({rows,result})}catch(error){reject(error)}};
      loadOwner(tx,db,names,key,guard,loaded=>{
-      loadedBlobs=loaded.blobs;for(const name of names)rows[name]=loaded.rows[name]===undefined||!STORES.includes(name)?loaded.rows[name]:hydrate(loaded.rows[name],loaded.blobs);
+      loadedBlobs=loaded.blobs;for(const name of names)rows[name]=STORES.includes(name)?hydrateRow(loaded,name):loaded.rows[name];
       if(!change)return;
       // Owner rows are only ever deleted here; their blobs go with them in the same transaction.
       const deleted={},view={objectStore(name){if(!STORES.includes(name))return tx.objectStore(name);return {delete(k){check(k===key,'removal_scope_changed');deleted[name]=undefined;}};}};
@@ -2779,9 +2800,20 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
   function serializePhysical(kind,payload){check(typeof kind==='string'&&kind.length>0);return contract.encode({schemaVersion:1,kind,payload:physicalValue(payload)});}
   function ref(value,prefixes='cxm'){exact(value,['id','digest','byteLength']);check(SHA.test(value.digest)&&integer(value.byteLength,1)&&prefixes.includes(value.id?.[0])&&value.id===value.id[0]+':'+value.digest);return value;}
   function partCopy(part){check(part&&typeof part==='object'&&Object.getOwnPropertySymbols(part).length===0);const d=Object.getOwnPropertyDescriptors(part);check(Object.keys(d).length===3&&['id','digest','bytes'].every(k=>d[k]?.enumerable&&Object.hasOwn(d[k],'value')));const {id,digest,bytes}=part;check(typeof id==='string'&&SHA.test(digest)&&byteArray(bytes));return {id,digest,bytes:new Uint8Array(bytes)};}
+  // Bytes travel as one base64 string, which JSON never escapes: an envelope's length is the length
+  // with empty bytes plus the base64 length, so the bytes are not encoded four times. Plain ids of one
+  // length give the same envelopes within a scope, so those lengths are measured once (Claude, 9 Dec 2026).
+  const envelopeMemo=new WeakMap();
+  function envelopes(part,scope,namespace){
+   const plain=/^[A-Za-z0-9:]+$/.test(part.id)&&SHA.test(part.digest),key=namespace+'|'+part.id.length;let memo=plain?envelopeMemo.get(scope):null;if(memo?.has(key))return memo.get(key);
+   const bare={id:part.id,digest:part.digest,bytes:new Uint8Array(0)},payload={instanceId:scope.instanceId,operationId:scope.operationId,requestDigest:scope.requestDigest,replayEpoch:scope.replayEpoch,part:bare},row={schemaVersion:1,namespace,ownerKey:scope.ownerKey,...payload};
+   const sizes=[serializePhysical('storedPart',row).length,serializePhysical(namespace==='generation'?'putGenerationPart':'putDescriptorBlock',payload).length,serializePhysical('readPartResult',{ok:true,value:bare}).length,serializePhysical('readPart',{instanceId:scope.instanceId,head:scope.head,id:part.id,digest:part.digest}).length];
+   if(plain){if(!memo)envelopeMemo.set(scope,memo=new Map());memo.set(key,sizes);}return sizes;
+  }
   function fitsPart(part,scope,limits,namespace='generation'){
-   const payload={instanceId:scope.instanceId,operationId:scope.operationId,requestDigest:scope.requestDigest,replayEpoch:scope.replayEpoch,part},row={schemaVersion:1,namespace,ownerKey:scope.ownerKey,...payload};
-   return (part.id[0]==='c'?part.bytes.length<=limits.chunkBytes:part.bytes.length<=limits.manifestPartBytes)&&serializePhysical('storedPart',row).length<=limits.rowBytes&&serializePhysical(namespace==='generation'?'putGenerationPart':'putDescriptorBlock',payload).length<=limits.requestBytes&&serializePhysical('readPartResult',{ok:true,value:part}).length<=limits.requestBytes&&serializePhysical('readPart',{instanceId:scope.instanceId,head:scope.head,id:part.id,digest:part.digest}).length<=limits.requestBytes;
+   check(byteArray(part.bytes));if(!(part.id[0]==='c'?part.bytes.length<=limits.chunkBytes:part.bytes.length<=limits.manifestPartBytes))return false;
+   const extra=4*Math.ceil(part.bytes.length/3),[stored,put,result,read]=envelopes(part,scope,namespace);
+   return stored+extra<=limits.rowBytes&&put+extra<=limits.requestBytes&&result+extra<=limits.requestBytes&&read<=limits.requestBytes;
   }
   function scopeFor(head,operationId,replayEpoch){return {ownerKey:head.ownerKey,instanceId:head.instanceId,head,operationId:operationId||head.lastOperationId,requestDigest:'0'.repeat(64),replayEpoch};}
   function storageBytes(parts,scope,namespace){let bytes=0;for(const part of parts){bytes+=serializePhysical('storedPart',{schemaVersion:1,namespace,ownerKey:scope.ownerKey,instanceId:scope.instanceId,operationId:scope.operationId,requestDigest:scope.requestDigest,replayEpoch:scope.replayEpoch,part}).length;check(integer(bytes));}return bytes;}
@@ -2811,10 +2843,20 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
   const verifyCausalMembership=attempt(async args=>{const head=copy(args.head),manifest=copy(args.manifest),record=copy(args.record),limits=limitsOf(copy(args.limits));metadata(head,manifest);boundedManifest(manifest,head,limits);check(await contract.digest(manifest)===head.manifestDigest,'manifest_digest_mismatch');check(record&&record.key===args.recordKey&&record.value!==null&&record.tombstone===null,'causal_live_record_required');const scope=scopeFor(head,null,0),reader=loader({...args,scope,limits});let found=null;if(manifest.recordRoot){const summary=await traverse(manifest.recordRoot,reader,scope,async item=>{check(found===null,'duplicate_record');const actual=await recordBytes(item,reader,scope);check(same(actual,record),'causal_record_mismatch');found=item.recordDigest;},args.recordKey);check(summary.count===manifest.recordCount,'record_count_mismatch');}check(found!==null,'causal_membership_missing');return {recordDigest:found};});
   async function builder(scope,limits,namespace='generation'){
    const parts=new Map();
-   function fits(prefix,bytes){return fitsPart({id:prefix+':'+'0'.repeat(64),digest:'0'.repeat(64),bytes},scope,limits,namespace);}
+   // A part's wire size depends only on its byte length (fixed placeholder id/digest, base64
+   // bytes need no escaping), so each prefix/length is checked once (Claude, 8 Dec 2026).
+   const fitMemo=new Map();
+   function fits(prefix,bytes){const key=prefix+':'+bytes.length;let ok=fitMemo.get(key);if(ok===undefined){ok=fitsPart({id:prefix+':'+'0'.repeat(64),digest:'0'.repeat(64),bytes},scope,limits,namespace);fitMemo.set(key,ok);}return ok;}
    async function add(prefix,bytes){check(fits(prefix,bytes),'wire_capacity','A bounded immutable object cannot fit.');const digest=await hash(bytes),part={id:prefix+':'+digest,digest,bytes:new Uint8Array(bytes)};parts.set(part.id,part);return {id:part.id,digest,byteLength:bytes.length};}
    function nodeBase(type){return {schemaVersion:1,type,ownerKey:scope.ownerKey,instanceId:scope.instanceId};}
-   function pack(items,make){const groups=[];let current=[];for(const item of items){const trial=[...current,item];if(fits(make.prefix,contract.encode(make.value(trial))))current=trial;else{check(current.length>0,'wire_limits_incompatible','Minimum graph metadata cannot fit.');groups.push(current);current=[item];check(fits(make.prefix,contract.encode(make.value(current))),'wire_limits_incompatible');}}if(current.length)groups.push(current);return groups;}
+   // Greedy grouping: each group is the longest run that fits. A group's encoding grows with every
+   // added item, so the run length is found by doubling then bisection: the same groups as adding
+   // items one at a time, with O(log n) encodes per group instead of one per item (Claude, 8 Dec 2026).
+   function pack(items,make){const groups=[],fitsRun=(start,end)=>fits(make.prefix,contract.encode(make.value(items.slice(start,end))));let start=0;
+    while(start<items.length){check(fitsRun(start,start+1),start===0?'wire_limits_incompatible':'wire_limits_incompatible','Minimum graph metadata cannot fit.');let good=start+1,step=1;
+     while(good<items.length){const probe=Math.min(items.length,good+step);if(fitsRun(start,probe)){good=probe;step*=2;}else{let low=good+1,high=probe-1;while(low<=high){const mid=(low+high)>>1;if(fitsRun(start,mid)){good=mid;low=mid+1;}else high=mid-1;}break;}}
+     groups.push(items.slice(start,good));start=good;}
+    return groups;}
    async function bytesTree(bytes,type){
     check(bytes.length>0);const chunks=[];let offset=0;while(offset<bytes.length){let low=1,high=Math.min(limits.chunkBytes,bytes.length-offset),best=0;while(low<=high){const mid=Math.floor((low+high)/2);if(fits('c',bytes.subarray(offset,offset+mid))){best=mid;low=mid+1;}else high=mid-1;}check(best>0,'wire_limits_incompatible');chunks.push({ref:await add('c',bytes.slice(offset,offset+best)),length:best});offset+=best;}
     let level=chunks;while(level.length>1){const make={prefix:'x',value:items=>({...nodeBase(type),byteLength:items.reduce((n,v)=>n+v.length,0),children:items.map(v=>v.ref)})};const groups=pack(level,make);check(groups.length<level.length,'wire_limits_incompatible','Capability cannot fit a reducing byte index.');const next=[];for(const group of groups){if(group.length===1)next.push(group[0]);else next.push({ref:await add('x',contract.encode(make.value(group))),length:group.reduce((n,v)=>n+v.length,0)});}level=next;}return level[0].ref;
@@ -2917,10 +2959,10 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
   const verifyGeneration=attempt(async({head,manifest,parts,references})=>{const bundle=bundles.get(references);check(bundle&&bundle.base,'read_evidence_required');await current(bundle.token);guard(bundle.capture);check(same(head,bundle.base.head),'head_mismatch');const value=take(await codec.verifyGeneration({head,manifest,parts,replayEpoch:bundle.probe.anchor.replayEpoch,limits:bundle.token.limits,resolvePart:reference=>call(bundle.token,'readPart',{instanceId:head.instanceId,head,id:reference.id,digest:reference.digest}).then(ok)}));await stable(bundle.token,bundle.probe);guard(bundle.capture);check(same(value.base,bundle.base),'read_evidence_mismatch');return copy(value.base);});
   const encodeGeneration=attempt(async args=>{args={...args,records:copy(args.records),head:args.head===null?null:copy(args.head)};const token=tokens.get(args.limits);check(token,'unsupported_capability','A private current LimitsToken is required.');await current(token);const cached=cache.get(token.capture.ownerKey);check(cached&&same(cached.capture,token.capture),'fresh_read_required');await stable(token,cached.probe);const expected=args.head===null?null:copy(args.head);check(same(expected,cached.probe.head),'head_mismatch');check(args.replayEpoch===(cached.probe.anchor?.replayEpoch??0),'epoch_mismatch');if(cached.probe.anchor)check(args.instanceId===cached.probe.anchor.instanceId,'instance_mismatch');const encoded=take(await codec.encodeGeneration({...args,head:expected,ownerKey:token.capture.ownerKey,limits:token.limits,previousGraph:expected===null?undefined:cached.graph}));guard(token.capture);await causal(token,{head:encoded.proposedHead,records:copy(args.records),replayEpoch:args.replayEpoch});await stable(token,cached.probe);guard(token.capture);return {publication:encoded.publication,proposedHead:encoded.proposedHead};});
   async function validatePublication(token,input){contract.validatePublication(input);validateCommitCapacity(input.expected,token.limits);const publication={...copy(contract.publicationDescriptor(input)),requestDigest:input.requestDigest,parts:input.parts.map(p=>({id:p.id,digest:p.digest,bytes:new Uint8Array(p.bytes)}))};delete publication.schemaVersion;const cached=cache.get(token.capture.ownerKey);check(cached&&same(cached.capture,token.capture),'fresh_read_required');await stable(token,cached.probe);check(same(publication.expected,cached.probe.head),'head_mismatch');check(publication.replayEpoch===(cached.probe.anchor?.replayEpoch??0),'epoch_mismatch');check(publication.manifest.ownerKey===token.capture.ownerKey&&(!cached.probe.anchor||publication.manifest.instanceId===cached.probe.anchor.instanceId),'owner_mismatch');check(await contract.digestPublication(publication)===publication.requestDigest,'request_digest_mismatch');guard(token.capture);
-   const head={ownerKey:token.capture.ownerKey,instanceId:publication.manifest.instanceId,revision:publication.expected?publication.expected.revision+1:1,generationId:publication.generationId,manifestDigest:await contract.digest(publication.manifest),schemaVersion:1,lastOperationId:publication.operationId};const verified=take(await codec.verifyGeneration({head,manifest:publication.manifest,parts:publication.parts,replayEpoch:publication.replayEpoch,limits:token.limits,resolvePart:reference=>{check(cached.probe.head!==null,'missing_reference');const known=cached.graph&&same(cached.graph.head,cached.probe.head)?knownParts(cached.graph).get(reference.id):undefined;if(known)return Promise.resolve(ok({id:known.id,digest:known.digest,bytes:new Uint8Array(known.bytes)}));return call(token,'readPart',{instanceId:head.instanceId,head:cached.probe.head,id:reference.id,digest:reference.digest}).then(ok);}}));guard(token.capture);check(verified.candidateDigest===publication.candidateDigest,'candidate_digest_mismatch');await causal(token,verified.base);await stable(token,cached.probe);return {publication,head,cached};
+   const head={ownerKey:token.capture.ownerKey,instanceId:publication.manifest.instanceId,revision:publication.expected?publication.expected.revision+1:1,generationId:publication.generationId,manifestDigest:await contract.digest(publication.manifest),schemaVersion:1,lastOperationId:publication.operationId};const verified=take(await codec.verifyGeneration({head,manifest:publication.manifest,parts:publication.parts,replayEpoch:publication.replayEpoch,limits:token.limits,resolvePart:reference=>{check(cached.probe.head!==null,'missing_reference');const known=cached.graph&&same(cached.graph.head,cached.probe.head)?knownParts(cached.graph).get(reference.id):undefined;if(known)return Promise.resolve(ok({id:known.id,digest:known.digest,bytes:new Uint8Array(known.bytes)}));return call(token,'readPart',{instanceId:head.instanceId,head:cached.probe.head,id:reference.id,digest:reference.digest}).then(ok);}}));guard(token.capture);check(verified.candidateDigest===publication.candidateDigest,'candidate_digest_mismatch');await causal(token,verified.base);await stable(token,cached.probe);return {publication,head,cached,verified};
   }
   const stageCandidate=attempt(async({capture,publication})=>{const token=await tokenFor(captureOf(capture)),validated=await validatePublication(token,publication);publication=validated.publication;const framed=take(await codec.frameDescriptor({publication,limits:token.limits}));guard(token.capture);const common={instanceId:publication.manifest.instanceId,operationId:publication.operationId,requestDigest:publication.requestDigest,replayEpoch:publication.replayEpoch};if(typeof io.putGenerationParts==='function'&&typeof io.putDescriptorBlocks==='function'){for(const [method,list] of [['putGenerationParts',publication.parts],['putDescriptorBlocks',framed.parts]])for(const batch of batches(method,common,list,token.limits)){await stable(token,validated.cached.probe);const ack=await call(token,method,{...common,parts:batch});exact(ack,['stored']);check(ack.stored===batch.length,'invalid_stage_ack');}}else{for(const part of publication.parts){await stable(token,validated.cached.probe);const ack=await call(token,'putGenerationPart',{...common,part});exact(ack,['stored']);check(ack.stored===true,'invalid_stage_ack');}for(const part of framed.parts){await stable(token,validated.cached.probe);const ack=await call(token,'putDescriptorBlock',{...common,part});exact(ack,['stored']);check(ack.stored===true,'invalid_stage_ack');}}await stable(token,validated.cached.probe);const result=await call(token,'stage',{...common,descriptorRoot:framed.root});exact(result,['staged']);check(result.staged===true,'invalid_stage_ack');await stable(token,validated.cached.probe);staged.set(publication.operationId,{capture:token.capture,publication,root:framed.root,head:validated.head});guard(token.capture);return {staged:true};});
-  const publish=attempt(async({capture,publication,beforeDispatch})=>{const token=await tokenFor(captureOf(capture)),validated=await validatePublication(token,publication);publication=validated.publication;const retained=staged.get(publication.operationId);check(retained&&same(retained.capture,token.capture)&&retained.publication.requestDigest===publication.requestDigest,'stage_required');const receipt=await call(token,'publish',{instanceId:publication.manifest.instanceId,operationId:publication.operationId,requestDigest:publication.requestDigest,replayEpoch:publication.replayEpoch,descriptorRoot:retained.root},beforeDispatch);contract.validateReceipt(receipt);check(receipt.operationId===publication.operationId&&receipt.requestDigest===publication.requestDigest,'receipt_mismatch');if(receipt.outcome==='committed'){check(same(receipt.committedHead,validated.head),'receipt_head_mismatch');remembered={head:copy(receipt.committedHead),anchor:{ownerKey:token.capture.ownerKey,instanceId:receipt.committedHead.instanceId,initialized:true,replayEpoch:publication.replayEpoch},absence:null};}guard(token.capture);return copy(receipt);});
+  const publish=attempt(async({capture,publication,beforeDispatch})=>{const token=await tokenFor(captureOf(capture)),validated=await validatePublication(token,publication);publication=validated.publication;const retained=staged.get(publication.operationId);check(retained&&same(retained.capture,token.capture)&&retained.publication.requestDigest===publication.requestDigest,'stage_required');const receipt=await call(token,'publish',{instanceId:publication.manifest.instanceId,operationId:publication.operationId,requestDigest:publication.requestDigest,replayEpoch:publication.replayEpoch,descriptorRoot:retained.root},beforeDispatch);contract.validateReceipt(receipt);check(receipt.operationId===publication.operationId&&receipt.requestDigest===publication.requestDigest,'receipt_mismatch');if(receipt.outcome==='committed'){check(same(receipt.committedHead,validated.head),'receipt_head_mismatch');remembered={head:copy(receipt.committedHead),anchor:{ownerKey:token.capture.ownerKey,instanceId:receipt.committedHead.instanceId,initialized:true,replayEpoch:publication.replayEpoch},absence:null};/* The committed generation is the one just verified here, byte for byte: the read after our own commit is served from it instead of downloaded again (Claude, 8 Dec 2026). */verifiedHeads.set(token.capture.ownerKey,{head:copy(receipt.committedHead),replayEpoch:publication.replayEpoch,base:copy(validated.verified.base),graph:validated.verified.graph});}guard(token.capture);return copy(receipt);});
   const readReceipt=attempt(async({capture,instanceId,operationId})=>{const token=await tokenFor(captureOf(capture));check(UUID.test(instanceId)&&UUID.test(operationId));const p=await probe(token,null);check(p.anchor&&p.anchor.instanceId===instanceId,'instance_mismatch');const receipt=await call(token,'readReceipt',{instanceId,operationId});if(receipt!==null){contract.validateReceipt(receipt);check(receipt.operationId===operationId,'receipt_mismatch');if(receipt.committedHead)check(receipt.committedHead.ownerKey===token.capture.ownerKey&&receipt.committedHead.instanceId===instanceId,'receipt_head_mismatch');}await stable(token,p);guard(token.capture);return copy(receipt);});
   return {admitLimits,encodeGeneration,verifyGeneration,fetchGeneration,stageCandidate,publish,readReceipt};
  }
@@ -10131,10 +10173,11 @@ ShuffleView.register('profile-account',()=>({title:uiText('account.section'),htm
     configured(); var context = root.accountContextView?.(), s = syncPort(context); if (!s || syncBusy) return failure('stale_context');
     syncBusy = true; try { var result = await s.now(context.capture); if (!result?.ok) ports.notice(text('account.sync.failed')); return result; } finally { syncBusy = false; rerender(); }
   }
-  // After a choice the account binding is replaced, but the running synchronization keeps the
-  // previous one until the app opens again ('stale_context', seen 5 and 7 Dec 2026). The app is
-  // reopened, which synchronizes on opening (Claude, 7 Dec 2026).
-  function reopenAfterChoice() { root.setTimeout?.(function () { root.location?.reload?.(); }, 1500); }
+  // After a choice, a sign-out or a removal the account binding is replaced, but the running
+  // synchronization keeps the previous one until the app opens again ('stale_context' after a
+  // choice, 5 and 7 Dec; failed cloud read after removal and a new sign-in, 8 Dec 2026). The app
+  // is reopened 1.5 s after its notice; opening binds and synchronizes (Claude, 7-8 Dec 2026).
+  function reopenApp() { root.setTimeout?.(function () { root.location?.reload?.(); }, 1500); }
   async function compareSync() {
     configured(); var context = root.accountContextView?.(), s = syncPort(context); if (!s || syncBusy) return failure('stale_context');
     syncBusy = true; rerender();
@@ -10144,7 +10187,7 @@ ShuffleView.register('profile-account',()=>({title:uiText('account.section'),htm
   async function chooseSync(choice) {
     configured(); var context = root.accountContextView?.(), s = syncPort(context); if (!s || syncBusy || !syncChoice || !sameCapture(syncChoice.capture, context.capture) || ['device','cloud'].indexOf(choice) === -1) return failure('stale_context');
     syncBusy = true; rerender();
-    try { var result = await s.confirm({ capture: syncChoice.capture, preview: syncChoice.preview, choice: choice }); if (!result?.ok) { ports.notice(text('account.sync.chooseFailed')); return result; } syncChoice = null; ports.notice(text(choice === 'device' ? 'account.sync.choseDevice' : 'account.sync.choseCloud')); reopenAfterChoice(); return result; }
+    try { var result = await s.confirm({ capture: syncChoice.capture, preview: syncChoice.preview, choice: choice }); if (!result?.ok) { ports.notice(text('account.sync.chooseFailed')); return result; } syncChoice = null; ports.notice(text(choice === 'device' ? 'account.sync.choseDevice' : 'account.sync.choseCloud')); reopenApp(); return result; }
     finally { syncBusy = false; rerender(); }
   }
   function conflictPort(context) { var s = syncPort(context); return s && s.conflicts && typeof s.conflicts.preview === 'function' ? s : null; }
@@ -10359,7 +10402,7 @@ ShuffleView.register('profile-account',()=>({title:uiText('account.section'),htm
       if (!result?.ok) return failView(op,result);
       var completed = result.value?.capture;
       if (!completed || !ports.context.isCurrent(completed)) return failure('stale_context');
-      operation = null; var closing=await ports.close();if(closing?.ok===false)return closing; ports.notice(text(remove ? 'account.remove.complete' : 'account.logout.complete')); return result;
+      operation = null; var closing=await ports.close();if(closing?.ok===false)return closing; ports.notice(text(remove ? 'account.remove.complete' : 'account.logout.complete')); reopenApp(); return result;
     } catch (_) { return failView(op,failure('transition_failed')); }
   }
   async function logout(retry) { return departure(retry === true ? operation : await start('logout'),false); }

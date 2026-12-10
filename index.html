@@ -1873,6 +1873,10 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
           for(const unit of def.units){const bs=unit.read(b.value),ls=unit.read(l.value),rs=unit.read(r.value);if(equal(ls,rs)||equal(rs,bs))states[unit.group]=ls;else if(equal(ls,bs))states[unit.group]=rs;else {states[unit.group]=ls;conflict(key,unit.group,display(bs),display(ls),display(rs))}}
           models.set(key,{def,states});try{selected={...l,value:def.compose(states)}}catch(e){if(e.code!=='dependency_conflict')throw e;conflict(key,'$dependency',b,l,r);selected=l}
         }
+        // A local deletion of a record the remote Head still holds unchanged is proven at that Head
+        // instead of the older retained base: the proof stays within the server's recent history
+        // however many commits other devices made meanwhile (Claude, 10 Dec 2026).
+        if(selected===l&&l&&l.value===null&&live(r)&&live(b)&&equal(r,b))selected={...l,tombstone:{baseHead:copy(remote.head)}};
         if(selected)records[key]=copy(selected);
       }
       function dependencyConflict(key,keys){

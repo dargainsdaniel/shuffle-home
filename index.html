@@ -3430,7 +3430,11 @@ const ShuffleSyncConfig=(function freeze(v){if(v&&typeof v==='object'){Object.va
    const p=publication(op),readback=await read(capture);await material(capture,readback.state,p);
    let receipt;
    try{receipt=await call(capture,args=>cloud.readReceipt(args),{capture,instanceId:p.manifest.instanceId,operationId:p.operationId});}
-   catch(error){if(!(p.expected===null&&error.code==='instance_mismatch'))throw error;receipt=null;}
+   catch(error){
+    // The service answers operation_pending for an operation it holds staged without a receipt (a publication
+    // interrupted between stage and publish). It is the same case as no receipt: continue with the retained
+    // publication below (Claude, 18 Dec 2026).
+    if(!(error.code==='operation_pending'||(p.expected===null&&error.code==='instance_mismatch')))throw error;receipt=null;}
    if(receipt!==null)return finish(capture,op,receipt);
    const remote=await call(capture,args=>cloud.fetchGeneration(args),{capture,knownHead:readback.state.comparison?.observedHead||null});
    check(same(remote?.head||null,p.expected)&&(remote?.replayEpoch??0)===p.replayEpoch,'outcome_unknown');

@@ -813,7 +813,7 @@ main h1+.knowledge-library>h2{position:absolute;width:1px;height:1px;margin:-1px
 .events-filter-controls[data-open="false"],.stages-filter-group[data-open="false"]{display:none}
 .stages-filter-group{display:flex;flex-wrap:wrap;gap:12px;align-items:end;width:100%}
 .stages-toolbar{margin:var(--space-4) 0 var(--space-3)}
-.stages-results-bar>p{flex:1 1 100%}.stages-results-bar{gap:8px}.stages-results-bar .view-switch button{padding-inline:10px}
+main .stages-results-bar>p{flex:0 0 100%}.stages-results-bar{gap:8px}.stages-results-bar .view-switch button{padding-inline:10px}
 }
 /* Shorter stage cards on phones, 17 Dec 2026 */
 @media (max-width:700px){
@@ -859,6 +859,10 @@ img.pokemon-sprite[data-tile="lime"]{background:var(--tile-lime)}
 .team-picker-option small{font:400 12px/16px var(--font-ui);color:var(--text-secondary)}
 .team-picker-option[aria-current=true]{background:var(--brand-soft);border-color:var(--control-checked)}
 .team-picker-empty{margin:0;color:var(--text-secondary)}
+/* Android emulator findings, 18 Dec 2026 */
+main h1[tabindex="-1"]:focus,main h1[tabindex="-1"]:focus-visible{outline:none}
+.calc-team-grid label.calc-check{min-height:44px;align-self:end;flex-wrap:nowrap;gap:6px}
+.calc-team-grid label.calc-check input[type=checkbox]{width:20px;height:20px;flex:none}
 
 /* App shell on the design-system components (Claude, 16 Dec 2026).
    Top bar = sh-topbar; one #nav = sh-bottomnav on phones/tablets and the sh-sidebar look on desktop;
@@ -1726,7 +1730,7 @@ dialog:has(.account-ui) { max-height:90%; max-width:95%; }
   <nav aria-label="Main navigation" id="nav"></nav>
   <div id="workspace">
     <div id="notice" role="status" aria-live="polite" tabindex="-1"></div>
-    <main id="main" tabindex="-1"></main>
+    <main id="main" tabindex="-1"><p class="app-loading" role="status" style="margin:24px 16px;font:400 15px/22px system-ui,sans-serif;color:#a8a9b6"><span lang="en">Loading Shuffle Home… The first visit downloads the whole app (about 27 MB) so it works offline.</span><br><span lang="pt-BR">Carregando o Shuffle Home… A primeira visita baixa o app inteiro (cerca de 27 MB) para funcionar offline.</span></p></main>
   </div>
   <dialog id="detail" aria-label="Details"></dialog>
   <script>// Synchronization configuration (Claude, 9 Nov 2026). Public values only; the admission is the
